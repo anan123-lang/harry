@@ -1,0 +1,627 @@
+repeat task.wait() until game:IsLoaded()
+local HttpService = game:GetService("HttpService")
+local TeleportService = game:GetService("TeleportService")
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local StarterGui = game:GetService("StarterGui")
+
+local CONFIG = {
+    MAX_SERVER_PAGES = 500,
+    BATCH_SIZE = 50,
+    BASE_DELAY = 0.8,
+    PAGE_FETCH_DELAY = 2.0,
+    RATE_LIMIT_WAIT = 51,
+    RATE_LIMIT_PAGE_COUNT = 3,
+    AVATAR_CHECK_DELAY = 0.7,
+    RETRY_COUNT = 5,
+    RETRY_DELAY_MULTIPLIER = 1.8,
+    TELEPORT_RETRY_DELAY = 5,
+    GUI_TOGGLE_KEY = Enum.KeyCode.RightShift,
+    THEME = {
+        Dark = {
+            Background = Color3.fromRGB(20, 20, 20), Secondary = Color3.fromRGB(35, 35, 35),
+            Text = Color3.fromRGB(240, 240, 240), Accent = Color3.fromRGB(0, 170, 255),
+            Error = Color3.fromRGB(255, 50, 50)
+        },
+        Light = {
+            Background = Color3.fromRGB(240, 240, 240), Secondary = Color3.fromRGB(220, 220, 220),
+            Text = Color3.fromRGB(20, 20, 20), Accent = Color3.fromRGB(0, 120, 215),
+            Error = Color3.fromRGB(200, 0, 0)
+        }
+    }
+}
+
+local currentTheme = CONFIG.THEME.Dark
+local isSniping = false
+local currentJob = nil
+local avatarCache = {}
+local rateLimitCounter = 0
+local lastBatchTime = 0
+local goofyModeCache = {servers = {}, players = {}} -- Goofy Modu için önbellek
+local goofyModeEnabled = false
+
+local function Notify(title, text, duration, icon)
+    StarterGui:SetCore("SendNotification", {
+        Title = title, Text = text, Duration = duration or 4,
+        Icon = icon or "rbxassetid://6726579484"
+    })
+end
+
+local _Request = (syn and syn.request) or (http and http.request) or http_request or (request and function(t) return request(t) end)
+if not _Request then Notify("Hata", "HTTP kütüphanesi bulunamadı!", 10) return end
+
+local function DynamicDelay()
+    local currentTime = os.time()
+    if currentTime - lastBatchTime < 1 then task.wait(1.2)
+    elseif currentTime - lastBatchTime < 2 then task.wait(0.8) end
+    lastBatchTime = os.time()
+end
+
+local function RobustRequest(options)
+    local retries, currentDelay = 0, CONFIG.BASE_DELAY
+    while retries <= CONFIG.RETRY_COUNT do
+        local success, response = pcall(_Request, options)
+        if success and response then
+            if response.StatusCode >= 200 and response.StatusCode < 300 then return response 
+            elseif response.StatusCode == 429 then
+                local waitTime = math.random(5, 8)
+                task.wait(waitTime)
+                currentDelay = currentDelay * CONFIG.RETRY_DELAY_MULTIPLIER 
+            else
+                task.wait(currentDelay)
+                currentDelay = currentDelay * CONFIG.RETRY_DELAY_MULTIPLIER 
+            end
+        else
+            task.wait(currentDelay)
+            currentDelay = currentDelay * CONFIG.RETRY_DELAY_MULTIPLIER 
+        end
+        retries += 1
+    end
+    return nil
+end
+
+if game.CoreGui:FindFirstChild("AdvancedSniper") then game.CoreGui.AdvancedSniper:Destroy() end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "AdvancedSniper"
+gui.Parent = game.CoreGui
+gui.ResetOnSpawn = false
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Size = UDim2.new(0, 320, 0, 420) -- Yükseklik artırıldı
+mainFrame.Position = UDim2.new(0.5, -160, 0.5, -210)
+mainFrame.BackgroundColor3 = currentTheme.Background
+mainFrame.BorderSizePixel = 0
+mainFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+mainFrame.Active = true
+mainFrame.Draggable = true
+mainFrame.Parent = gui
+
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 8)
+corner.Parent = mainFrame
+
+local titleBar = Instance.new("Frame")
+titleBar.Size = UDim2.new(1, 0, 0, 30)
+titleBar.BackgroundColor3 = currentTheme.Secondary
+titleBar.BorderSizePixel = 0
+titleBar.Parent = mainFrame
+
+local titleText = Instance.new("TextLabel")
+titleText.Size = UDim2.new(1, -40, 1, 0)
+titleText.Position = UDim2.new(0, 10, 0, 0)
+titleText.BackgroundTransparency = 1
+titleText.Text = "Advanced Player Sniper"
+titleText.TextColor3 = currentTheme.Text
+titleText.Font = Enum.Font.GothamBold
+titleText.TextSize = 14
+titleText.TextXAlignment = Enum.TextXAlignment.Left
+titleText.Parent = titleBar
+
+local closeButton = Instance.new("TextButton")
+closeButton.Size = UDim2.new(0, 30, 1, 0)
+closeButton.Position = UDim2.new(1, -30, 0, 0)
+closeButton.BackgroundTransparency = 1
+closeButton.Text = "X"
+closeButton.TextColor3 = currentTheme.Text
+closeButton.Font = Enum.Font.GothamBold
+closeButton.TextSize = 14
+closeButton.Parent = titleBar
+closeButton.MouseButton1Click:Connect(function() gui.Enabled = false end)
+
+local function CreateInput(parent, yPos, placeholder, isReadOnly, initialText)
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.new(0.9, 0, 0, 40)
+    frame.Position = UDim2.new(0.05, 0, yPos, 0)
+    frame.BackgroundTransparency = 1
+    frame.Parent = parent
+    
+    local box = Instance.new("TextBox")
+    box.Size = UDim2.new(1, 0, 0, 30)
+    box.Position = UDim2.new(0, 0, 0, 10)
+    box.PlaceholderText = placeholder
+    box.Text = initialText or ""
+    box.BackgroundColor3 = currentTheme.Secondary
+    box.TextColor3 = currentTheme.Text
+    box.Font = Enum.Font.Gotham
+    box.TextSize = 12
+    box.ClearTextOnFocus = false
+    box.TextEditable = not isReadOnly
+    box.Parent = frame
+    
+    local newCorner = Instance.new("UICorner") 
+    newCorner.CornerRadius = UDim.new(0, 4)
+    newCorner.Parent = box 
+    
+    local newPadding = Instance.new("UIPadding") 
+    newPadding.PaddingLeft = UDim.new(0, 8)
+    newPadding.PaddingRight = UDim.new(0, 8)
+    newPadding.Parent = box 
+    
+    return box
+end
+
+local placeIdBox = CreateInput(mainFrame, 0.1, "Oyun Kimliği (Place ID)", true, tostring(game.PlaceId))
+local targetBox = CreateInput(mainFrame, 0.2, "Kullanıcı Adı veya Kullanıcı Kimliği") 
+
+-- Goofy Modu Butonu
+local goofyModeBtn = Instance.new("TextButton")
+goofyModeBtn.Size = UDim2.new(0.9, 0, 0, 25)
+goofyModeBtn.Position = UDim2.new(0.05, 0, 0.35, 0)
+goofyModeBtn.Text = "Goofy Modu: Kapalı"
+goofyModeBtn.TextColor3 = currentTheme.Text
+goofyModeBtn.Font = Enum.Font.Gotham
+goofyModeBtn.TextSize = 12
+goofyModeBtn.BackgroundColor3 = currentTheme.Secondary
+goofyModeBtn.Parent = mainFrame
+local goofyCorner = Instance.new("UICorner")
+goofyCorner.CornerRadius = UDim.new(0, 4)
+goofyCorner.Parent = goofyModeBtn
+
+goofyModeBtn.MouseButton1Click:Connect(function()
+    goofyModeEnabled = not goofyModeEnabled
+    goofyModeBtn.Text = "Goofy Modu: " .. (goofyModeEnabled and "Açık" or "Kapalı")
+    if goofyModeEnabled then
+        goofyModeBtn.BackgroundColor3 = currentTheme.Accent
+        Notify("Goofy Modu", "Sunucu önbelleği aktif!", 3)
+    else
+        goofyModeBtn.BackgroundColor3 = currentTheme.Secondary
+        Notify("Goofy Modu", "Sunucu önbelleği kapatıldı", 3)
+    end
+end)
+
+local snipeButton = Instance.new("TextButton")
+snipeButton.Size = UDim2.new(0.9, 0, 0, 40)
+snipeButton.Position = UDim2.new(0.05, 0, 0.45, 0) -- Konum güncellendi
+snipeButton.Text = "NİŞANLAMAYI BAŞLAT"
+snipeButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+snipeButton.Font = Enum.Font.GothamBold
+snipeButton.TextSize = 14
+snipeButton.BackgroundColor3 = currentTheme.Accent
+snipeButton.Parent = mainFrame
+local buttonCorner = Instance.new("UICorner")
+buttonCorner.CornerRadius = UDim.new(0, 4)
+buttonCorner.Parent = snipeButton
+
+local pagesLabel = Instance.new("TextLabel")
+pagesLabel.Size = UDim2.new(0.4, 0, 0, 20)
+pagesLabel.Position = UDim2.new(0.05, 0, 0.6, 0) -- Konum güncellendi
+pagesLabel.BackgroundTransparency = 1
+pagesLabel.Text = "Sayfalar: 0"
+pagesLabel.TextColor3 = currentTheme.Text
+pagesLabel.Font = Enum.Font.Gotham
+pagesLabel.TextSize = 11
+pagesLabel.TextXAlignment = Enum.TextXAlignment.Left
+pagesLabel.Parent = mainFrame
+
+local serversLabel = Instance.new("TextLabel")
+serversLabel.Size = UDim2.new(0.4, 0, 0, 20)
+serversLabel.Position = UDim2.new(0.55, 0, 0.6, 0) -- Konum güncellendi
+serversLabel.BackgroundTransparency = 1
+serversLabel.Text = "Sunucular: 0"
+serversLabel.TextColor3 = currentTheme.Text
+serversLabel.Font = Enum.Font.Gotham
+serversLabel.TextSize = 11
+serversLabel.TextXAlignment = Enum.TextXAlignment.Left
+serversLabel.Parent = mainFrame
+
+local playersLabel = Instance.new("TextLabel")
+playersLabel.Size = UDim2.new(0.4, 0, 0, 20)
+playersLabel.Position = UDim2.new(0.05, 0, 0.65, 0) -- Konum güncellendi
+playersLabel.BackgroundTransparency = 1
+playersLabel.Text = "Oyuncular: 0"
+playersLabel.TextColor3 = currentTheme.Text
+playersLabel.Font = Enum.Font.Gotham
+playersLabel.TextSize = 11
+playersLabel.TextXAlignment = Enum.TextXAlignment.Left
+playersLabel.Parent = mainFrame
+
+local cacheLabel = Instance.new("TextLabel") -- Önbellek etiketi eklendi
+cacheLabel.Size = UDim2.new(0.4, 0, 0, 20)
+cacheLabel.Position = UDim2.new(0.55, 0, 0.65, 0) -- Konum güncellendi
+cacheLabel.BackgroundTransparency = 1
+cacheLabel.Text = "Önbellek: 0"
+cacheLabel.TextColor3 = currentTheme.Text
+cacheLabel.Font = Enum.Font.Gotham
+cacheLabel.TextSize = 11
+cacheLabel.TextXAlignment = Enum.TextXAlignment.Left
+cacheLabel.Parent = mainFrame
+
+local statusLabel = Instance.new("TextLabel")
+statusLabel.Size = UDim2.new(0.9, 0, 0, 50)
+statusLabel.Position = UDim2.new(0.05, 0, 0.7, 0) -- Konum güncellendi
+statusLabel.BackgroundTransparency = 1
+statusLabel.Text = "Hazır"
+statusLabel.TextColor3 = currentTheme.Text
+statusLabel.Font = Enum.Font.Gotham
+statusLabel.TextSize = 12
+statusLabel.TextWrapped = true
+statusLabel.TextXAlignment = Enum.TextXAlignment.Center
+statusLabel.TextYAlignment = Enum.TextYAlignment.Top
+statusLabel.Parent = mainFrame
+
+local themeToggleBtn = Instance.new("TextButton")
+themeToggleBtn.Size = UDim2.new(0.9, 0, 0, 25)
+themeToggleBtn.Position = UDim2.new(0.05, 0, 0.85, 0) -- Konum güncellendi
+themeToggleBtn.Text = "Tema Değiştir (Koyu / Açık)"
+themeToggleBtn.TextColor3 = currentTheme.Text
+themeToggleBtn.Font = Enum.Font.Gotham
+themeToggleBtn.TextSize = 12
+themeToggleBtn.BackgroundColor3 = currentTheme.Secondary
+themeToggleBtn.Parent = mainFrame
+local themeCorner = Instance.new("UICorner")
+themeCorner.CornerRadius = UDim.new(0, 4)
+themeCorner.Parent = themeToggleBtn
+
+local function ApplyTheme(theme)
+    currentTheme = theme
+    mainFrame.BackgroundColor3 = theme.Background
+    titleBar.BackgroundColor3 = theme.Secondary
+    titleText.TextColor3 = theme.Text
+    closeButton.TextColor3 = theme.Text
+    placeIdBox.BackgroundColor3 = theme.Secondary
+    placeIdBox.TextColor3 = theme.Text
+    targetBox.BackgroundColor3 = theme.Secondary
+    targetBox.TextColor3 = theme.Text
+    snipeButton.BackgroundColor3 = theme.Accent
+    snipeButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+    pagesLabel.TextColor3 = theme.Text
+    serversLabel.TextColor3 = theme.Text
+    playersLabel.TextColor3 = theme.Text
+    cacheLabel.TextColor3 = theme.Text
+    statusLabel.TextColor3 = theme.Text
+    themeToggleBtn.BackgroundColor3 = theme.Secondary
+    themeToggleBtn.TextColor3 = theme.Text
+    goofyModeBtn.BackgroundColor3 = goofyModeEnabled and theme.Accent or theme.Secondary
+end
+
+themeToggleBtn.MouseButton1Click:Connect(function()
+    ApplyTheme(currentTheme == CONFIG.THEME.Dark and CONFIG.THEME.Light or CONFIG.THEME.Dark)
+end)
+
+local function GetUserId(target)
+    if tonumber(target) then return tonumber(target) end
+    local success, userId = pcall(Players.GetUserIdFromNameAsync, Players, target)
+    return success and userId or nil
+end
+
+local function GetPlayerAvatarUrl(userId)
+    if avatarCache[userId] then return avatarCache[userId] end
+    local url = string.format("https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=%d&size=150x150&format=Png", userId)
+    local options = {Url = url, Method = "GET"}
+    local response = RobustRequest(options)
+    if not response then return nil end
+    local success, data = pcall(HttpService.JSONDecode, HttpService, response.Body)
+    if not success then return nil end
+    if data and data.data and data.data[1] and data.data[1].imageUrl then
+        avatarCache[userId] = data.data[1].imageUrl
+        return data.data[1].imageUrl
+    else return nil end
+end
+
+local function FindPlayerInBatch(batch, targetAvatarUrl)
+    local requests = {}
+    for i, entry in ipairs(batch) do
+        table.insert(requests, {
+            type = "AvatarHeadShot",
+            token = entry.token,
+            format = "Png",
+            size = "150x150"
+        })
+    end
+    local options = {
+        Url = "https://thumbnails.roblox.com/v1/batch",
+        Method = "POST",
+        Headers = {["Content-Type"] = "application/json", ["Accept"] = "application/json"},
+        Body = HttpService:JSONEncode(requests)
+    }
+    DynamicDelay()
+    local response = RobustRequest(options)
+    if not response then return nil, nil end
+    local success, data = pcall(HttpService.JSONDecode, HttpService, response.Body)
+    if not success or not data or not data.data then return nil, nil end
+    for i, responseItem in ipairs(data.data) do
+        if responseItem.state == "Completed" and responseItem.imageUrl == targetAvatarUrl then
+            return batch[i].placeId, batch[i].jobId
+        end
+    end
+    return nil, nil
+end
+
+-- Goofy Modu için sunucuları toplama fonksiyonu
+local function FetchAllServers(placeId)
+    statusLabel.Text = "Goofy Modu: Sunucular toplanıyor..."
+    local cursor = ""
+    local pagesFetched = 0
+    local totalServers = 0
+    local totalPlayers = 0
+    
+    goofyModeCache.players = {}
+    goofyModeCache.servers = {}
+    
+    while pagesFetched < CONFIG.MAX_SERVER_PAGES and isSniping do
+        if pagesFetched > 0 and pagesFetched % CONFIG.RATE_LIMIT_PAGE_COUNT == 0 then
+            statusLabel.Text = "API hız sınırı önlemi: "..CONFIG.RATE_LIMIT_WAIT.."s bekleniyor..."
+            for i = CONFIG.RATE_LIMIT_WAIT, 1, -1 do
+                if not isSniping then break end
+                statusLabel.Text = "API hız sınırı önlemi: "..i.."s kaldı..."
+                task.wait(1)
+            end
+            statusLabel.Text = "Bekleme tamamlandı. Devam ediliyor..."
+            task.wait(1)
+        end
+        
+        local url = "https://games.roblox.com/v1/games/"..placeId.."/servers/0?limit=100"
+        if cursor ~= "" then url = url.."&cursor="..cursor end
+        statusLabel.Text = "Sayfa "..(pagesFetched+1).." yükleniyor..."
+        task.wait(CONFIG.PAGE_FETCH_DELAY)
+        
+        local options = {Url = url, Method = "GET"}
+        local response = RobustRequest(options)
+        
+        if not response then
+            task.wait(3)
+            response = RobustRequest(options)
+            if not response then cursor = nil end
+        end
+        
+        if response then
+            local success, data = pcall(HttpService.JSONDecode, HttpService, response.Body)
+            if not success or not data or not data.data then cursor = nil
+            else
+                for _, server in ipairs(data.data) do
+                    if server.playing and server.playing > 0 and server.playerTokens then
+                        totalServers = totalServers + 1
+                        totalPlayers = totalPlayers + server.playing
+                        
+                        table.insert(goofyModeCache.servers, {
+                            id = server.id,
+                            playing = server.playing,
+                            tokens = server.playerTokens
+                        })
+                        
+                        for _, token in ipairs(server.playerTokens) do
+                            table.insert(goofyModeCache.players, {
+                                token = token,
+                                placeId = placeId,
+                                jobId = server.id
+                            })
+                        end
+                    end
+                end
+                
+                pagesFetched = pagesFetched + 1
+                pagesLabel.Text = "Sayfalar: "..pagesFetched
+                serversLabel.Text = "Sunucular: "..totalServers
+                playersLabel.Text = "Oyuncular: "..totalPlayers
+                cacheLabel.Text = "Önbellek: "..#goofyModeCache.players
+                statusLabel.Text = "Sayfa "..pagesFetched..": "..#goofyModeCache.players.." oyuncu toplandı"
+                
+                if data and data.nextPageCursor then 
+                    cursor = data.nextPageCursor 
+                else 
+                    cursor = nil 
+                end
+            end
+        end
+        
+        if not cursor then break end
+        task.wait(0.5)
+    end
+    
+    cacheLabel.Text = "Önbellek: "..#goofyModeCache.players
+    Notify("Goofy Modu", #goofyModeCache.players.." oyuncu önbelleğe alındı!", 5)
+end
+
+local function StartSnipe()
+    if isSniping then
+        isSniping = false
+        snipeButton.Text = "NİŞANLAMAYI BAŞLAT"
+        statusLabel.Text = "İşlem iptal edildi."
+        return
+    end
+    local placeId = tonumber(placeIdBox.Text)
+    local target = targetBox.Text
+    if not placeId or #target < 2 then Notify("Hata", "Geçersiz giriş!", 3) return end
+    isSniping = true
+    snipeButton.Text = "NİŞANLANIYOR... (İPTAL ET)"
+    statusLabel.Text = "Başlatılıyor..."
+    rateLimitCounter = 0
+    currentJob = task.spawn(function()
+        local userId = GetUserId(target)
+        if not userId then
+            statusLabel.Text = "Kullanıcı bulunamadı: " .. target
+            isSniping = false
+            snipeButton.Text = "NİŞANLAMAYI BAŞLAT"
+            Notify("Hata", "Kullanıcı bulunamadı: " .. target, 5)
+            return
+        end
+        statusLabel.Text = "Kullanıcı kimliği alındı: " .. userId
+        task.wait(0.2)
+        local avatarUrl = GetPlayerAvatarUrl(userId)
+        if not avatarUrl then
+            statusLabel.Text = "Avatar alınamadı!"
+            isSniping = false
+            snipeButton.Text = "NİŞANLAMAYI BAŞLAT"
+            return
+        end
+        
+        -- Goofy Modu kontrolü
+        if goofyModeEnabled then
+            -- Önbellek boşsa sunucuları topla
+            if #goofyModeCache.players == 0 then
+                FetchAllServers(placeId)
+            else
+                statusLabel.Text = "Goofy Modu: Önbellek kullanılıyor ("..#goofyModeCache.players.." oyuncu)"
+            end
+            
+            -- Önbellekteki tüm oyuncuları kontrol et
+            local found = false
+            statusLabel.Text = "Goofy Modu: Avatar kontrolü başladı..."
+            
+            for i = 1, #goofyModeCache.players, CONFIG.BATCH_SIZE do
+                if not isSniping then break end
+                
+                local batch = {}
+                local endIdx = math.min(i + CONFIG.BATCH_SIZE - 1, #goofyModeCache.players)
+                for j = i, endIdx do
+                    table.insert(batch, goofyModeCache.players[j])
+                end
+                
+                cacheLabel.Text = "Kontrol: "..i.."-"..endIdx.." / "..#goofyModeCache.players
+                statusLabel.Text = "Goofy Modu: "..endIdx.."/"..#goofyModeCache.players.." kontrol ediliyor..."
+                
+                local foundPlaceId, foundJobId = FindPlayerInBatch(batch, avatarUrl)
+                if foundPlaceId and foundJobId then
+                    statusLabel.Text = "Bulundu! Işınlanılıyor..."
+                    Notify("Başarılı", target.." bulundu!", 3)
+                    
+                    for attempt = 1, CONFIG.RETRY_COUNT do
+                        local success, err = pcall(function()
+                            TeleportService:TeleportToPlaceInstance(foundPlaceId, foundJobId)
+                        end)
+                        if success then 
+                            found = true 
+                            break 
+                        else
+                            statusLabel.Text = "Işınlanma hatası ("..attempt.."/"..CONFIG.RETRY_COUNT..")"
+                            task.wait(CONFIG.TELEPORT_RETRY_DELAY)
+                        end
+                    end
+                    
+                    if found then break end
+                end
+                
+                task.wait(CONFIG.AVATAR_CHECK_DELAY)
+            end
+            
+            if not found then
+                statusLabel.Text = target.." önbellekte bulunamadı!"
+                Notify("Bulunamadı", target.." aktif sunucularda yok", 5)
+            end
+            
+            isSniping = false
+            snipeButton.Text = "NİŞANLAMAYI BAŞLAT"
+            return
+        end
+        
+        -- Normal Mod
+        statusLabel.Text = "Avatar URL'si alındı. Sunucular taranıyor..."
+        Notify("Bilgi", "Hedef aranıyor: " .. target, 5)
+        local cursor, pagesFetched, totalServers, totalPlayers, found = "", 0, 0, 0, false
+        while pagesFetched < CONFIG.MAX_SERVER_PAGES and isSniping and not found do
+            if pagesFetched > 0 and pagesFetched % CONFIG.RATE_LIMIT_PAGE_COUNT == 0 then
+                statusLabel.Text = "API hız sınırı önlemi: "..CONFIG.RATE_LIMIT_WAIT.."s bekleniyor..."
+                for i = CONFIG.RATE_LIMIT_WAIT, 1, -1 do
+                    if not isSniping then break end
+                    statusLabel.Text = "API hız sınırı önlemi: "..i.."s kaldı..."
+                    task.wait(1)
+                end
+                statusLabel.Text = "Bekleme tamamlandı. Devam ediliyor..."
+                task.wait(1)
+            end
+            
+            local url = "https://games.roblox.com/v1/games/"..placeId.."/servers/0?limit=100"
+            if cursor ~= "" then url = url.."&cursor="..cursor end
+            statusLabel.Text = "Sayfa "..(pagesFetched+1).." yükleniyor..."
+            task.wait(CONFIG.PAGE_FETCH_DELAY)
+            local options = {Url = url, Method = "GET"}
+            local response = RobustRequest(options)
+            if not response then
+                task.wait(3)
+                response = RobustRequest(options)
+                if not response then cursor = nil end
+            end
+            if response then
+                local success, data = pcall(HttpService.JSONDecode, HttpService, response.Body)
+                if not success or not data or not data.data then cursor = nil
+                else
+                    local servers = {}
+                    for _, server in ipairs(data.data) do
+                        if server.playing and server.playing > 0 and server.playerTokens then
+                            totalServers = totalServers + 1
+                            totalPlayers = totalPlayers + server.playing
+                            for _, token in ipairs(server.playerTokens) do
+                                table.insert(servers, {
+                                    placeId = placeId,
+                                    jobId = server.id,
+                                    token = token
+                                })
+                            end
+                        end
+                    end
+                    pagesFetched = pagesFetched + 1
+                    pagesLabel.Text = "Sayfalar: "..pagesFetched
+                    serversLabel.Text = "Sunucular: "..totalServers
+                    playersLabel.Text = "Oyuncular: "..totalPlayers
+                    cacheLabel.Text = "Önbellek: 0"
+                    statusLabel.Text = "Sayfa "..pagesFetched..": "..#servers.." sunucu"
+                    if #servers > 500 then CONFIG.AVATAR_CHECK_DELAY = 1.0 end
+                    local batchCount = 0
+                    local totalBatches = math.ceil(#servers / CONFIG.BATCH_SIZE)
+                    for i = 1, #servers, CONFIG.BATCH_SIZE do
+                        if not isSniping or found then break end
+                        batchCount = batchCount + 1
+                        statusLabel.Text = "Sayfa "..pagesFetched.." - Batch "..batchCount.."/"..totalBatches
+                        local batch, endIdx = {}, math.min(i+CONFIG.BATCH_SIZE-1, #servers)
+                        for j = i, endIdx do table.insert(batch, servers[j]) end
+                        local foundPlaceId, foundJobId = FindPlayerInBatch(batch, avatarUrl)
+                        if foundPlaceId and foundJobId then
+                            statusLabel.Text = "Bulundu! Işınlanılıyor..."
+                            Notify("Başarılı", target.." bulundu!", 3)
+                            for attempt = 1, CONFIG.RETRY_COUNT do
+                                local success, err = pcall(function()
+                                    TeleportService:TeleportToPlaceInstance(foundPlaceId, foundJobId)
+                                end)
+                                if success then found = true break
+                                else
+                                    statusLabel.Text = "Işınlanma hatası ("..attempt.."/"..CONFIG.RETRY_COUNT..")"
+                                    task.wait(CONFIG.TELEPORT_RETRY_DELAY)
+                                end
+                            end
+                            if found then break end
+                        end
+                        if not found and batchCount < totalBatches then task.wait(CONFIG.AVATAR_CHECK_DELAY) end
+                    end
+                    if data and data.nextPageCursor then cursor = data.nextPageCursor else cursor = nil end
+                end
+            end
+            if not cursor then break end
+            task.wait(0.5)
+        end
+        if not found then statusLabel.Text = target.." aktif sunucularda bulunamadı!"
+        else statusLabel.Text = "Işınlanma başarılı!" end
+        isSniping = false
+        snipeButton.Text = "NİŞANLAMAYI BAŞLAT"
+    end)
+end
+
+snipeButton.MouseButton1Click:Connect(StartSnipe)
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if not gameProcessed and input.KeyCode == CONFIG.GUI_TOGGLE_KEY then gui.Enabled = not gui.Enabled end
+end)
+
+ApplyTheme(CONFIG.THEME.Dark)
+statusLabel.Text = "Hazır. Nişanlama için hedef girin."
+cacheLabel.Text = "Önbellek: 0"
+Notify("Gelişmiş Nişancı", "Goofy Modu aktif!", 5)
